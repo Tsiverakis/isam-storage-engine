@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "isam.h"
+#include <unistd.h>
 
 /* File-Scoped Engine State */
 long total_ios = 0;
@@ -268,15 +269,114 @@ static int compare_entries( const char *a, const char *b, int attr_id, int attr_
     return 0;
 }
 
-/* ============================================================================
- * 6. Public ISAM API — Stubs for Day 2+ (Partner A) & Queries (Partner B)
- * ========================================================================== */
+/* Public ISAM API & Queries */
 
 ISAM_ErrorCode ISAM_CreateIndex( const char *fileName, const char *attrName, const int attrLen ) {
-    /* Day 2 */
-    (void)fileName; (void)attrName; (void)attrLen;
-    ISAM_errno = ISAM_ERROR;
-    return ISAM_ERROR;
+    /* Validate inputs */
+    if ( fileName == NULL || fileName[0] == '\0'){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    int attr_id = resolve_attr_id(attrName, attrLen);
+    if (attr_id < 0){
+        ISAM_errno = ISAM_ERROR;
+        return  ISAM_ERROR;
+    }
+
+    /* Build <fileName>-<attrName>.isam */
+    char index_name[sizeof(open_files[0].filename)];
+    int written = snprintf(index_name, sizeof(index_name), "%s-%s.isam", fileName, attrName);
+    if ( written < 0 || (size_t)written >= sizeof(index_name)){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* Reject if the file already exists */
+    if (access(index_name, F_OK) == 0){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* Create and open the bf file */
+    if ( BF_CreateFile(index_name) != BF_OK){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    int desc = -1;
+    if (BF_OpenFile(index_name, &desc) != BF_OK){
+        //rollback empty file
+        remove(index_name);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* Allocate block 0 */
+    BF_Block *block0 = NULL;
+    BF_Block_Init(&block0);
+    if ( block0 == NULL ){
+        BF_CloseFile(desc);
+        remove(index_name);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    
+    
+    if ( isam_bf_allocate_block(desc, block0) != BF_OK ){
+        BF_Block_Destroy(&block0);
+        BF_CloseFile(desc);
+        remove(index_name);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* Zero block0 and populate isam info metadata */
+    char *data = BF_Block_GetData(block0);
+    if(data == NULL){
+        isam_bf_unpin_block(block0);
+        BF_Block_Destroy(&block0);
+        BF_CloseFile(desc);
+        remove(index_name);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+    memset(data, 0, BF_BLOCK_SIZE);
+
+
+    ISAM_info info;
+    memset(&info, 0, sizeof(ISAM_info));
+    strncpy(info.magic, ISAM_MAGIC, sizeof(info.magic) - 1);
+    info.attr_id               = attr_id;
+    strncpy(info.attr_name, attrName, sizeof(info.attr_name) - 1);
+    info.attr_len              = attrLen;
+    info.entry_size            = attrLen + sizeof(int);
+    info.max_entries_per_block = (BF_BLOCK_SIZE - ISAM_BLOCK_HEADER_SIZE) / info.entry_size;
+    info.level1_blocks         = 0;
+    info.level2_start_block    = 0;
+    info.level2_blocks         = 0;
+    info.is_sorted             = 0;
+    info.total_entries         = 0;
+
+    memcpy(data, &info, sizeof(ISAM_info));
+
+    /* Mark dirty, unpin, destroy handel, close */
+    BF_Block_SetDirty(block0);
+    BF_ErrorCode unpin_err, close_err;
+    unpin_err = isam_bf_unpin_block(block0);
+    BF_Block_Destroy(&block0);
+    close_err = BF_CloseFile(desc);
+
+    if (unpin_err != BF_OK || close_err != BF_OK){
+        remove(index_name);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    ISAM_errno = ISAM_OK;
+    return ISAM_OK;
+
 }
 
 ISAM_ErrorCode ISAM_DestroyIndex(const char *IndexFileName) {
@@ -287,10 +387,105 @@ ISAM_ErrorCode ISAM_DestroyIndex(const char *IndexFileName) {
 }
 
 ISAM_ErrorCode ISAM_OpenIndexFile(const char *IndexFileName, int *IndexFileDesc) {
-    /* Day 2 */
-    (void)IndexFileName; (void)IndexFileDesc;
-    ISAM_errno = ISAM_ERROR;
-    return ISAM_ERROR;
+    /* Validate arguments */
+    if ( IndexFileName == NULL || IndexFileName[0] == '\0' || IndexFileDesc == NULL){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    if (strlen(IndexFileName) >= sizeof(open_files[0].filename)){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* Reserve a free slot index in open files*/
+    int slot_index = find_free_slot();
+    if (slot_index <0 ){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* Open bf file and confirm block0 exists */
+    int desc = -1;
+    if ( BF_OpenFile(IndexFileName, &desc) != BF_OK){
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    int num_blocks = 0;
+    if ( BF_GetBlockCounter(desc, &num_blocks) != BF_OK || num_blocks < 1 ){
+        BF_CloseFile(desc);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* Initialize handle and pin block0 */
+    BF_Block *block0 = NULL;
+    BF_Block_Init(&block0);
+    if ( block0 == NULL ){
+        BF_CloseFile(desc);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    if ( isam_bf_get_block(desc, 0, block0) != BF_OK){
+        BF_Block_Destroy(&block0);
+        BF_CloseFile(desc);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    char *data = BF_Block_GetData(block0);
+    if (data == NULL ){
+        isam_bf_unpin_block(block0);
+        BF_Block_Destroy(&block0);
+        BF_CloseFile(desc);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* Validate isam info metadata */
+    ISAM_info *info = (ISAM_info *)data;
+    int valid = 1;
+
+    if ( strncmp(info->magic, ISAM_MAGIC, sizeof(info->magic)) != 0 ){
+        valid = 0;
+    }else if( info->attr_name[sizeof(info->attr_name) - 1] != '\0'){
+        valid = 0;
+    }else if( resolve_attr_id(info->attr_name, info->attr_len) != info->attr_id){
+        valid = 0;
+    }else if( info->entry_size != info->attr_len + (int)sizeof(int)){
+        valid = 0;
+    }else if( info->max_entries_per_block != (BF_BLOCK_SIZE - ISAM_BLOCK_HEADER_SIZE) / info->entry_size){
+        valid = 0;
+    }else if( info->level1_blocks < 0 || info->level2_blocks < 0 || info->total_entries < 0){
+        valid = 0;
+    }else if( info->is_sorted != 0 && info->is_sorted != 1){
+        valid = 0;
+    }else if( 1 + (long)info->level1_blocks + (long)info->level2_blocks > (long)num_blocks){
+        valid = 0;
+    }
+
+    if ( valid == 0){
+        isam_bf_unpin_block(block0);
+        BF_Block_Destroy(&block0);
+        BF_CloseFile(desc);
+        ISAM_errno = ISAM_ERROR;
+        return ISAM_ERROR;
+    }
+
+    /* register active slot(block0 stays pinned)*/
+    memset(&open_files[slot_index], 0, sizeof(ISAM_OpenFile));
+    open_files[slot_index].in_use = 1;
+    open_files[slot_index].fileDesc = desc;
+    strncpy(open_files[slot_index].filename, IndexFileName, sizeof(open_files[slot_index].filename) - 1);
+    open_files[slot_index].block0 = block0;
+    open_files[slot_index].info = info;
+    open_files[slot_index].meta_dirty = 0;
+
+    *IndexFileDesc = desc;
+    ISAM_errno = ISAM_OK;
+    return ISAM_OK;
 }
 
 ISAM_ErrorCode ISAM_CloseIndexFile(int IndexFileDesc) {
@@ -322,8 +517,32 @@ ISAM_ErrorCode ISAM_GetNextEntry( int IndexFileDesc, void *value, int operation,
 }
 
 void ISAM_PrintError(char *ErrorString) {
-    /* Day 2 */
-    (void)ErrorString;
+    const char *message = NULL;
+
+    switch (ISAM_errno)
+    {
+    case ISAM_OK:
+        message = "no error";
+        break;
+    case ISAM_ERROR:
+        message = "General ISAM error";
+        break;
+    case ISAM_EOVAL:
+        message = "No more matching entries";
+        break;
+    case ISAM_EOF:
+        message = "End of ISAM file reached";
+        break;
+    default:
+        message = "Unknown ISAM error";
+        break;
+    }
+
+    if ( ErrorString != NULL && ErrorString[0] != '\0'){
+        fprintf(stderr, "%s: %s\n", ErrorString, message);
+    }else{
+        fprintf(stderr, "%s\n", message);
+    }
 }
 
 void ISAM_Close(void) {
