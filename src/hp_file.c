@@ -6,7 +6,7 @@
 #include "block_records.h"
 #include "hp_file.h"
 #include "record.h"
-
+#include "isam.h"
 /* helper: function that checks if a bf function executed successfully*/
 #define CALL_BF(call)         \
   {                           \
@@ -24,6 +24,14 @@ typedef struct {
   BF_Block *block0;
   HP_info *info;
 } OpenFileSlot;
+
+
+
+static BF_ErrorCode hp_bf_get_block(int fd, int block_num, BF_Block *block);
+static BF_ErrorCode hp_bf_allocate_block(int fd, BF_Block *block);
+static int record_matches_predicate(const Record *rec, int attr_id, int op, const void *value);
+static const void *record_attr_ptr(const Record *rec, int attr_id);
+
 
 static OpenFileSlot open_files[BF_MAX_OPEN_FILES];
 
@@ -188,17 +196,18 @@ HP_ErrorCode HP_CloseFile(int fileDesc) {
   BF_ErrorCode code = BF_UnpinBlock(slot->block0);  /*Unpinning block0 because we didnt do so at HP_CloseFile*/
   BF_Block_Destroy(&slot->block0);
 
+
+  slot->in_use=0;
+  slot->fileDesc=-1;
+  slot->block0=NULL;
+  slot->info=NULL;
+
   /*Checking if there was an error unpinning*/
   if (code != BF_OK) {
     BF_PrintError(code);
     BF_CloseFile(fileDesc); /*Trying to close the file at bf level even if the unpin failed*/
     return HP_ERROR;
   }
-
-  /*Freeing the slot in RAM*/
-  slot->in_use=0;
-  slot->block0=NULL;
-  slot->info=NULL;
 
 
   /*Closing the file on BF level*/
@@ -226,11 +235,14 @@ HP_ErrorCode HP_InsertEntry(int fileDesc, Record record) {
   if(info->last_block_id==0 || info->last_block_records==info->max_records_per_block){
 
       /*If the file is empty or the last block is full*/
-
-      if(BF_AllocateBlock(fileDesc, data_block) != 0){
-          BF_Block_Destroy(&data_block);
-          return HP_ERROR;
+      if (hp_bf_allocate_block(fileDesc, data_block) != BF_OK) {
+        BF_Block_Destroy(&data_block);
+        return HP_ERROR;
       }
+
+      char *data = BF_Block_GetData(data_block);
+      memset(data, 0, BF_BLOCK_SIZE);
+
 
       /*Coping the record into slot 0 of the data block*/
       if(blockSetRecord(data_block, 0, record)!=0){
@@ -245,8 +257,8 @@ HP_ErrorCode HP_InsertEntry(int fileDesc, Record record) {
       info->last_block_records=1;
 
       /*Storing the count at offset 456 of data block*/
-      char *data=BF_Block_GetData(data_block);
-      *(int *)(data + (RECORDS_PER_BLOCK * sizeof(Record))) = 1;
+      int count=1;
+      memcpy(data+(RECORDS_PER_BLOCK * sizeof(Record)), &count, sizeof(int));
   }else{
 
     /*If there is space on the last block*/
@@ -563,4 +575,245 @@ HP_ErrorCode HP_GetNextRecordWithID(int fileDesc, Record *record, void *value) {
   BF_Block_Destroy(&block);
   
   return HP_EOF;
+}
+
+
+
+static BF_ErrorCode hp_bf_get_block(int fd, int block_num, BF_Block *block){
+  BF_ErrorCode code=BF_GetBlock(fd, block_num, block);
+
+  if(code==BF_OK){
+    total_ios++;
+  }
+
+  return code;
+}
+
+
+static BF_ErrorCode hp_bf_allocate_block(int fd, BF_Block *block){
+  BF_ErrorCode code=BF_AllocateBlock(fd, block);
+
+  if(code==BF_OK){
+    total_ios++;
+  }
+
+  return code;
+}
+
+
+static int record_matches_predicate(const Record *rec, int attr_id, int op, const void *value){
+  if(rec==NULL || value==NULL){
+    return 0;
+  }
+
+  int cmp=0;
+
+  if(attr_id==ISAM_ATTR_ID || attr_id==ISAM_ATTR_POSTCODE){
+    int lhs=(attr_id==ISAM_ATTR_ID) ? rec->id : rec->postcode;
+    int rhs=0;
+    memcpy(&rhs, value, sizeof(int));
+
+    if (lhs<rhs) {
+      cmp= -1;
+    }else if(lhs > rhs){
+      cmp= 1;
+    }else{
+      cmp=0;
+    }
+
+  }else if(attr_id==ISAM_ATTR_FIRSTNAME){
+    cmp=strncmp(rec->firstname, (const char *)value, sizeof(rec->firstname));
+  }else if(attr_id==ISAM_ATTR_LASTNAME){
+    cmp = strncmp(rec->lastname, (const char *)value, sizeof(rec->lastname));
+  }else if(attr_id==ISAM_ATTR_CITY){
+    cmp = strncmp(rec->city, (const char *)value, sizeof(rec->city));
+  }else{
+    return 0;
+  }
+
+  if(op==EQUAL){
+    return cmp==0;
+  }
+  if(op==LESS_THAN){
+    return cmp<0;
+  }
+  if(op==GREATER_THAN){
+    return cmp>0;
+  }
+
+  return 0;
+}
+
+
+static const void *record_attr_ptr(const Record *rec, int attr_id) {
+  if(rec==NULL){
+    return NULL;
+  }
+
+  if(attr_id==ISAM_ATTR_ID){
+    return &rec->id;
+  }
+  if(attr_id==ISAM_ATTR_FIRSTNAME){
+    return rec->firstname;
+  }
+  if(attr_id==ISAM_ATTR_LASTNAME){
+    return rec->lastname;
+  }
+  if(attr_id==ISAM_ATTR_POSTCODE){
+    return &rec->postcode;
+  }
+  if(attr_id==ISAM_ATTR_CITY){
+    return rec->city;
+  }
+
+  return NULL;
+}
+
+
+
+HP_ErrorCode HP_GetBlockCount(int fileDesc, int *num_blocks){
+  if(num_blocks == NULL){
+    return HP_ERROR;
+  }
+
+  OpenFileSlot *slot=get_open_slot(fileDesc);
+
+  if(slot==NULL || slot->info==NULL){
+    return HP_ERROR;
+  }
+
+  *num_blocks=slot->info->last_block_id;
+  return HP_OK;
+}
+
+HP_ErrorCode HP_ScanBlock(int fileDesc, int blockid, int attr_id, int op, const void *value, int count_only, int *match_count){
+  OpenFileSlot *slot=get_open_slot(fileDesc);
+
+  if(slot==NULL || slot->info==NULL || value==NULL){
+    return HP_ERROR;
+  }
+  if(attr_id<ISAM_ATTR_ID || attr_id>ISAM_ATTR_CITY){
+    return HP_ERROR;
+  }
+  if(op!=EQUAL && op!=LESS_THAN && op!=GREATER_THAN){
+    return HP_ERROR;
+  }
+
+  int valid_records_num=get_records_in_block(slot->info, blockid);
+  if(valid_records_num==0){
+    return HP_ERROR;
+  }
+
+  BF_Block *block=NULL;
+  BF_Block_Init(&block);
+
+  BF_ErrorCode code=hp_bf_get_block(fileDesc, blockid, block);
+
+  if(code!=BF_OK){
+    BF_PrintError(code);
+    BF_Block_Destroy(&block);
+    return HP_ERROR;
+  }
+
+  for(int j=0; j<valid_records_num; j++){
+    Record rec;
+    if(blockGetRecord(block, j, &rec)!=0){
+      BF_UnpinBlock(block);
+      BF_Block_Destroy(&block);
+      return HP_ERROR;
+    }
+
+    if(record_matches_predicate(&rec, attr_id, op, value)){
+      if(!count_only){
+        printRecord(rec);
+      }
+
+      if(match_count!=NULL){
+        (*match_count)++;
+      }
+    }
+  }
+
+  code=BF_UnpinBlock(block);
+  if(code!=BF_OK){
+    BF_PrintError(code);
+    BF_Block_Destroy(&block);
+    return HP_ERROR;
+  }
+
+  BF_Block_Destroy(&block);
+  return HP_OK;
+}
+
+
+
+HP_ErrorCode HP_SeqScan(int fileDesc, int attr_id, int op, const void *value, int count_only) {
+  OpenFileSlot *slot=get_open_slot(fileDesc);
+  if(slot==NULL || slot->info==NULL || value==NULL){
+    return HP_ERROR;
+  }
+
+  int matches=0;
+  for(int b=1; b<=slot->info->last_block_id; b++){
+    if(HP_ScanBlock(fileDesc, b, attr_id, op, value, count_only, &matches) != HP_OK){
+      return HP_ERROR;
+    }
+  }
+
+  if(count_only){
+    printf("%d\n", matches);
+  }
+  return HP_OK;
+}
+
+HP_ErrorCode HP_BuildIndexFromHeap(int hp_fd, int isam_fd, int attr_id) {
+  OpenFileSlot *slot=get_open_slot(hp_fd);
+  if(slot==NULL || slot->info==NULL){
+    return HP_ERROR;
+  }
+  if(attr_id<ISAM_ATTR_ID || attr_id>ISAM_ATTR_CITY){
+    return HP_ERROR;
+  }
+
+  BF_Block *block=NULL;
+  BF_Block_Init(&block);
+
+  for(int b=1; b<=slot->info->last_block_id; b++){
+    int valid_records_num=get_records_in_block(slot->info, b);
+    BF_ErrorCode code=hp_bf_get_block(hp_fd, b, block);
+
+    if(code != BF_OK){
+      BF_PrintError(code);
+      BF_Block_Destroy(&block);
+      return HP_ERROR;
+    }
+
+    for(int j=0; j<valid_records_num; j++){
+      Record rec;
+
+      if(blockGetRecord(block, j, &rec)!=0){
+        BF_UnpinBlock(block);
+        BF_Block_Destroy(&block);
+        return HP_ERROR;
+      }
+
+      const void *key_ptr=record_attr_ptr(&rec, attr_id);
+      int block_id=b;
+      if(key_ptr==NULL || ISAM_InsertEntry(isam_fd, (void *)key_ptr, &block_id)!=ISAM_OK){
+        BF_UnpinBlock(block);
+        BF_Block_Destroy(&block);
+        return HP_ERROR;
+      }
+    }
+
+    code=BF_UnpinBlock(block);
+    if(code!=BF_OK){
+      BF_PrintError(code);
+      BF_Block_Destroy(&block);
+      return HP_ERROR;
+    }
+  }
+
+  BF_Block_Destroy(&block);
+  return HP_OK;
 }
