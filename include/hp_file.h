@@ -84,4 +84,21 @@ HP_ErrorCode HP_GetNextRecordWithID(
     Record *record,             /* η εγγραφή που επιστρέφεται */
     void *value                 /* η τιμή του id που αναζητείται */);
 
+
+
+
+/* Επιστρέφει στο *num_blocks τον αριθμό των data blocks του heap file (0 αν κενό). */
+HP_ErrorCode HP_GetBlockCount(int fileDesc, int *num_blocks);
+
+/* Καρφιτσώνει 1 φορά το blockid, ελέγχει τις έγκυρες εγγραφές του για (attr_id, op, value),
+   εκτυπώνει όσες ταιριάζουν εκτός αν count_only != 0, και προσθέτει στο *match_count. */
+HP_ErrorCode HP_ScanBlock(int fileDesc, int blockid, int attr_id, int op, const void *value, int count_only, int *match_count);
+
+/* Σαρώνει σειριακά τα blocks 1..last_block_id καλώντας HP_ScanBlock. */
+HP_ErrorCode HP_SeqScan(int fileDesc, int attr_id, int op, const void *value, int count_only);
+
+/* Διαβάζει σειριακά το heap file (1 pin ανά block) και γεμίζει τον δείκτη isam_fd. */
+HP_ErrorCode HP_BuildIndexFromHeap(int hp_fd, int isam_fd, int attr_id);
+
+
 #endif  // HP_FILE_H
