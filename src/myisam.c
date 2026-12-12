@@ -10,6 +10,11 @@
 #define MAX_PATH_LENGTH 512
 
 
+static int is_valid_op(int op){
+  return op == EQUAL || op == LESS_THAN || op == GREATER_THAN;
+}
+
+
 /* Επιστρέφει το μήκος του πεδίου που αντιστοιχεί στο attr_id*/
 static int attr_len_from_id(int attr_id){
     if(attr_id==ISAM_ATTR_ID || attr_id==ISAM_ATTR_POSTCODE){
@@ -255,7 +260,7 @@ static int run_build_index_mode(const char *rel_name, int attr_id){
 }
 
 
-/* Mode 3 (-r relationname -x idxfile [-o op] -v value [-y])
+/* Mode 3 (-r relationname -x idxfile [-o op] -v value [-y]) */
 /* Εκτελεί αναζήτηση μέσω του ISAM index και σαρώνει τα μοναδικά blocks του heap file που επιστρέφει η ISAM_GetNextEntry. */
 static int run_index_query_mode(const char *rel_name, const char *idx_name, int op, const char *raw_val, int count_only){
     int attr_id=infer_attr_id_from_index_name(idx_name);
