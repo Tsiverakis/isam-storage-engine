@@ -20,7 +20,7 @@ LDFLAGS := -L$(LIB_DIR) -Wl,-rpath,'$$ORIGIN/../lib'
 LDLIBS  := -lbf
 
 TARGET      := $(BIN_DIR)/myisam
-TEST_TARGET := $(BIN_DIR)/test_sort
+TEST_TARGET := $(BIN_DIR)/test_isam
 
 # Shared engine objects (no main)
 ENGINE_OBJS := \
@@ -30,7 +30,7 @@ ENGINE_OBJS := \
 	$(OBJ_DIR)/isam.o
 
 MYISAM_OBJS := $(ENGINE_OBJS) $(OBJ_DIR)/myisam.o
-TEST_OBJS   := $(ENGINE_OBJS) $(OBJ_DIR)/test_sort.o
+TEST_OBJS   := $(ENGINE_OBJS) $(OBJ_DIR)/test_isam.o
 
 # Rebuild all objects if any header changes (e.g., ISAM_BUFFERS_FOR_SORTING)
 HEADERS := $(wildcard $(INC_DIR)/*.h)
@@ -52,7 +52,7 @@ $(TEST_TARGET): $(TEST_OBJS) | $(BIN_DIR)
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/test_sort.o: $(TEST_DIR)/test_sort.c $(HEADERS) | $(OBJ_DIR)
+$(OBJ_DIR)/test_isam.o: $(TEST_DIR)/test_isam.c $(HEADERS) | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BIN_DIR) $(OBJ_DIR):
